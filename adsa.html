@@ -392,12 +392,38 @@
                     woodcutting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
                     mining: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
                     foraging: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
-                    hunting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }
+                    hunting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    fishing: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    firemaking: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    smithing: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    cooking: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    runecrafting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    alchemy: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    fletching: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    herblore: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                    crafting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }
                 };
                 (GAME_DATA.ACTIONS.woodcutting || []).forEach(a => { this.workers.woodcutting.assigned[a.id] = 0; this.workers.woodcutting.progress[a.id] = 0; });
                 (GAME_DATA.ACTIONS.mining || []).forEach(a => { this.workers.mining.assigned[a.id] = 0; this.workers.mining.progress[a.id] = 0; });
                 (GAME_DATA.ACTIONS.foraging || []).forEach(a => { this.workers.foraging.assigned[a.id] = 0; this.workers.foraging.progress[a.id] = 0; });
                 (GAME_DATA.ACTIONS.hunting || []).forEach(a => { this.workers.hunting.assigned[a.id] = 0; this.workers.hunting.progress[a.id] = 0; });
+                (GAME_DATA.ACTIONS.fishing || []).forEach(a => { this.workers.fishing.assigned[a.id] = 0; this.workers.fishing.progress[a.id] = 0; });
+                Object.keys(GAME_DATA.RECIPES || {}).forEach(skillId => {
+                    (GAME_DATA.RECIPES[skillId] || []).forEach(r => {
+                        if (this.workers[skillId]) {
+                            this.workers[skillId].assigned[r.id] = 0;
+                            this.workers[skillId].progress[r.id] = 0;
+                        }
+                    });
+                });
+                // Empire-wide proficiencies (gathering skills)
+                this.empire_skills = {
+                    woodcutting: { level: 1, currentXP: 0, xpToNextLevel: 100 },
+                    mining: { level: 1, currentXP: 0, xpToNextLevel: 100 },
+                    fishing: { level: 1, currentXP: 0, xpToNextLevel: 100 },
+                    foraging: { level: 1, currentXP: 0, xpToNextLevel: 100 },
+                    hunting: { level: 1, currentXP: 0, xpToNextLevel: 100 }
+                };
             }
         }
 
@@ -511,6 +537,35 @@
                 return time;
             }
             
+            // Empire skill helpers and epic tiering
+            getSkillYieldMultiplier(skillId) {
+                const buffKey = `empireYield_${skillId}`;
+                return this.hasBuff(buffKey) ? 1.25 : 1.0;
+            }
+            addEmpireSkillXP(skillId, amount) {
+                const es = this.state.empire_skills?.[skillId]; if (!es || amount <= 0) return;
+                es.currentXP += amount;
+                while (es.currentXP >= es.xpToNextLevel) {
+                    es.currentXP -= es.xpToNextLevel;
+                    es.level = Math.min(99, es.level + 1);
+                    es.xpToNextLevel = Math.floor(es.xpToNextLevel * 1.18);
+                    this.uiManager.showFloatingText(`Guild ${GAME_DATA.SKILLS[skillId].name} Rank ${es.level}!`, 'text-green-300');
+                    // Short celebratory buff to workers output for this skill
+                    const key = `empireYield_${skillId}`; this.state.player.activeBuffs[key] = Date.now() + 90 * 1000;
+                }
+            }
+            determineTieredOutput(skillId, action, baseItemId) {
+                const list = (GAME_DATA.ACTIONS[skillId] || []).slice().sort((a,b)=>a.level-b.level);
+                const idx = list.findIndex(a => a.id === action.id);
+                if (idx === -1 || idx === list.length - 1) return baseItemId;
+                const empire = this.state.empire_skills?.[skillId]; if (!empire) return baseItemId;
+                const next = list[idx + 1];
+                const over = Math.max(0, empire.level - action.level);
+                const chance = Math.min(50, over * 2); // up to 50% at +25 levels
+                if (Math.random() * 100 < chance) return next.output?.itemId || baseItemId;
+                return baseItemId;
+            }
+            
             // Worker helpers
             getWorkerSpeedMultiplier(skillId, action) {
                 const workersForSkill = this.state.workers?.[skillId];
@@ -524,35 +579,63 @@
                 if (!workersForSkill) return 1;
                 const yieldLevel = workersForSkill.upgrades?.yieldLevel || 0;
                 // 10% more per level
-                return 1 + (0.10 * yieldLevel);
+                return (1 + (0.10 * yieldLevel)) * this.getSkillYieldMultiplier(skillId);
             }
             
             processWorkers(deltaMs) {
                 const workerSkills = Object.keys(this.state.workers || {});
                 for (const skillId of workerSkills) {
                     const ws = this.state.workers[skillId]; if (!ws) continue;
-                    const actions = GAME_DATA.ACTIONS[skillId] || [];
-                    for (const action of actions) {
-                        const assigned = ws.assigned[action.id] || 0; if (assigned <= 0) continue;
-                        const perCycleTime = this.calculateActionTime({ ...action, skillId }) * this.getWorkerSpeedMultiplier(skillId, action);
-                        ws.progress[action.id] += deltaMs * assigned;
-                        const cycles = Math.floor(ws.progress[action.id] / perCycleTime);
-                        if (cycles > 0) {
-                            ws.progress[action.id] %= perCycleTime;
-                            const totalQty = (action.output?.quantity || 0) * cycles * this.getWorkerYieldMultiplier(skillId, action);
-                            if (action.output?.itemId && totalQty > 0) {
-                                this.addToBank(action.output.itemId, Math.floor(totalQty));
-                                // Worker XP to player skill, reduced rate (50%)
-                                const xpGain = (action.xp || 0) * cycles * 0.5;
-                                this.state.player.skills[skillId].addXP(xpGain, this);
+                    const list = (GAME_DATA.ACTIONS[skillId] || GAME_DATA.RECIPES[skillId] || []);
+                    for (const act of list) {
+                        const assigned = ws.assigned[act.id] || 0; if (assigned <= 0) continue;
+                        const perCycleTime = this.calculateActionTime({ ...act, skillId }) * this.getWorkerSpeedMultiplier(skillId, act);
+                        ws.progress[act.id] += deltaMs * assigned;
+                        let cycles = Math.floor(ws.progress[act.id] / perCycleTime);
+                        if (cycles <= 0) continue;
+                        // For artisan recipes, ensure inputs; cap cycles by available inputs
+                        let effectiveCycles = cycles;
+                        if (GAME_DATA.RECIPES[skillId]) {
+                            if (act.input && act.input.length > 0) {
+                                const maxByInputs = act.input.reduce((min, inp) => {
+                                    const have = this.state.bank[inp.itemId] || 0;
+                                    const per = inp.quantity;
+                                    return Math.min(min, Math.floor(have / per));
+                                }, Infinity);
+                                effectiveCycles = Math.min(cycles, isFinite(maxByInputs) ? maxByInputs : 0);
+                                if (effectiveCycles <= 0) { continue; }
+                                // Consume inputs for all cycles
+                                act.input.forEach(inp => this.removeFromBank(inp.itemId, inp.quantity * effectiveCycles));
                             }
-                            // Rare drops (each cycle independently, reduced chance)
-                            if (action.rareDrop) {
-                                for (let i = 0; i < cycles; i++) {
-                                    if (Math.random() * 100 < (action.rareDrop.chance * 0.6)) {
-                                        this.addToBank(action.rareDrop.itemId, 1);
-                                    }
-                                }
+                        }
+                        ws.progress[act.id] -= perCycleTime * effectiveCycles;
+                        // Determine base total output
+                        let baseQty = (act.output?.quantity || 0) * effectiveCycles;
+                        let outId = act.output?.itemId;
+                        // Runecrafting scaling based on level
+                        if (skillId === 'runecrafting' && outId) {
+                            const lvl = this.state.player.skills[skillId].level;
+                            const mult = Math.max(1, 1 + Math.floor((lvl - act.level) / 11));
+                            baseQty *= mult;
+                        }
+                        // Tier upgrades for gathering
+                        if ((GAME_DATA.ACTIONS[skillId] || []).length && outId) {
+                            const maybeOut = this.determineTieredOutput(skillId, act, outId);
+                            outId = maybeOut;
+                        }
+                        // Apply yield bonuses (workers + empire buff)
+                        const totalQty = Math.floor(baseQty * this.getWorkerYieldMultiplier(skillId, act));
+                        if (outId && totalQty > 0) {
+                            this.addToBank(outId, totalQty);
+                            // XP to player skill and empire proficiency
+                            const xpGain = (act.xp || 0) * effectiveCycles * 0.5;
+                            this.state.player.skills[skillId]?.addXP(xpGain, this);
+                            if (this.state.empire_skills[skillId]) this.addEmpireSkillXP(skillId, (act.xp || 0) * effectiveCycles * 0.3);
+                        }
+                        // Rare drops (reduced chance)
+                        if (act.rareDrop) {
+                            for (let i = 0; i < effectiveCycles; i++) {
+                                if (Math.random() * 100 < (act.rareDrop.chance * 0.6)) this.addToBank(act.rareDrop.itemId, 1);
                             }
                         }
                     }
@@ -564,9 +647,14 @@
             gainActionRewards(action, loops) {
                 const skill = this.state.player.skills[action.skillId]; skill.addXP(action.xp * loops, this);
                 const mastery = this.getMastery(action.skillId, action.id); mastery.addXP(action.baseTime / 1000 * loops);
+                if (this.state.empire_skills[action.skillId]) this.addEmpireSkillXP(action.skillId, action.xp * loops * 0.4);
                 if (action.output && action.output.itemId) {
-                    this.addToBank(action.output.itemId, action.output.quantity * loops);
-                    this.uiManager.showFloatingText(`+${action.output.quantity * loops} ${GAME_DATA.ITEMS[action.output.itemId].name}`, 'text-white');
+                    let outId = action.output.itemId;
+                    // Tier upgrade chance based on empire skill
+                    outId = this.determineTieredOutput(action.skillId, action, outId);
+                    const qty = Math.floor(action.output.quantity * loops * this.getSkillYieldMultiplier(action.skillId));
+                    this.addToBank(outId, Math.max(1, qty));
+                    this.uiManager.showFloatingText(`+${Math.max(1, qty)} ${GAME_DATA.ITEMS[outId].name}`, 'text-white');
                 }
                 if (action.rareDrop) {
                     for (let i = 0; i < loops; i++) {
@@ -664,7 +752,19 @@
                 const cost = this.getHireCost(skillId);
                 if (!this.spendGold(cost)) { this.uiManager.showModal('Not Enough Gold', `<p>You need ${cost} gold to hire a worker.</p>`); return; }
                 ws.total += 1;
-                const name = (skillId === 'woodcutting') ? 'Timberhand' : (skillId === 'mining') ? 'Miner' : (skillId === 'foraging') ? 'Forager' : (skillId === 'hunting') ? 'Trapper' : 'Worker';
+                const name = (skillId === 'woodcutting') ? 'Timberhand'
+                    : (skillId === 'mining') ? 'Miner'
+                    : (skillId === 'fishing') ? 'Fisher'
+                    : (skillId === 'foraging') ? 'Forager'
+                    : (skillId === 'hunting') ? 'Trapper'
+                    : (skillId === 'firemaking') ? 'Firekeeper'
+                    : (skillId === 'smithing') ? 'Smith'
+                    : (skillId === 'cooking') ? 'Chef'
+                    : (skillId === 'runecrafting') ? 'Scribe'
+                    : (skillId === 'alchemy') ? 'Alchemist'
+                    : (skillId === 'fletching') ? 'Fletcher'
+                    : (skillId === 'herblore') ? 'Herbalist'
+                    : (skillId === 'crafting') ? 'Crafter' : 'Worker';
                 this.uiManager.showFloatingText(`+1 ${name} Hired`, 'text-green-400');
                 this.uiManager.renderView();
             }
@@ -674,7 +774,19 @@
                 if (!this.spendGold(cost)) { this.uiManager.showModal('Not Enough Gold', `<p>You need ${cost} gold to upgrade.</p>`); return; }
                 if (type === 'speed') ws.upgrades.speedLevel += 1;
                 if (type === 'yield') ws.upgrades.yieldLevel += 1;
-                const place = (skillId === 'woodcutting') ? 'Timber Lodge' : (skillId === 'mining') ? 'Mining Camp' : (skillId === 'foraging') ? "Grove Pavilion" : (skillId === 'hunting') ? "Trapper's Lodge" : 'Workshop';
+                const place = (skillId === 'woodcutting') ? 'Timber Lodge'
+                    : (skillId === 'mining') ? 'Mining Camp'
+                    : (skillId === 'fishing') ? 'Fishery'
+                    : (skillId === 'foraging') ? 'Grove Pavilion'
+                    : (skillId === 'hunting') ? "Trapper's Lodge"
+                    : (skillId === 'firemaking') ? 'Bonfire Circle'
+                    : (skillId === 'smithing') ? 'Forge'
+                    : (skillId === 'cooking') ? 'Kitchen'
+                    : (skillId === 'runecrafting') ? 'Scriptorium'
+                    : (skillId === 'alchemy') ? 'Laboratory'
+                    : (skillId === 'fletching') ? "Fletcher's Nook"
+                    : (skillId === 'herblore') ? 'Herbal Hut'
+                    : (skillId === 'crafting') ? "Craftsman's Hall" : 'Workshop';
                 this.uiManager.showFloatingText(`${place} Upgraded!`, 'text-yellow-300');
                 this.uiManager.renderView();
             }
@@ -791,13 +903,31 @@
                                 woodcutting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
                                 mining: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
                                 foraging: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
-                                hunting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }
+                                hunting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                fishing: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                firemaking: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                smithing: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                cooking: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                runecrafting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                alchemy: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                fletching: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                herblore: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} },
+                                crafting: { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }
                             };
                         }
                         if (!this.state.workers.woodcutting) { this.state.workers.woodcutting = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
                         if (!this.state.workers.mining) { this.state.workers.mining = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
                         if (!this.state.workers.foraging) { this.state.workers.foraging = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
                         if (!this.state.workers.hunting) { this.state.workers.hunting = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.fishing) { this.state.workers.fishing = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.firemaking) { this.state.workers.firemaking = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.smithing) { this.state.workers.smithing = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.cooking) { this.state.workers.cooking = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.runecrafting) { this.state.workers.runecrafting = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.alchemy) { this.state.workers.alchemy = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.fletching) { this.state.workers.fletching = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.herblore) { this.state.workers.herblore = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
+                        if (!this.state.workers.crafting) { this.state.workers.crafting = { total: 0, upgrades: { speedLevel: 0, yieldLevel: 0 }, assigned: {}, progress: {} }; }
                         (GAME_DATA.ACTIONS.woodcutting || []).forEach(a => {
                             if (typeof this.state.workers.woodcutting.assigned[a.id] !== 'number') this.state.workers.woodcutting.assigned[a.id] = 0;
                             if (typeof this.state.workers.woodcutting.progress[a.id] !== 'number') this.state.workers.woodcutting.progress[a.id] = 0;
@@ -814,14 +944,31 @@
                             if (typeof this.state.workers.hunting.assigned[a.id] !== 'number') this.state.workers.hunting.assigned[a.id] = 0;
                             if (typeof this.state.workers.hunting.progress[a.id] !== 'number') this.state.workers.hunting.progress[a.id] = 0;
                         });
-                         // Backfill empire system defaults if missing
-                         if (!this.state.empire) { this.state.empire = { units: {}, lastTick: Date.now(), production: { goldPerSec: 0, runesPerSec: 0, essencePerSec: 0 }, buffers: { gold: 0, runes: 0, essence: 0 } }; }
-                        if (!this.state.empire.units) this.state.empire.units = {};
-                        Object.keys(GAME_DATA.UNITS).forEach(id => { if (typeof this.state.empire.units[id] !== 'number') this.state.empire.units[id] = 0; });
-                        // Backfill army system defaults if missing
-                        if (!this.state.army) { this.state.army = { units: {}, lastTick: Date.now(), production: { dps: 0, hps: 0, hungry: false }, upkeep: { foodBuffer: 0, hungry: false }, fly: { accumDmg: 0, accumHeal: 0, lastFlush: Date.now() } }; }
-                        if (!this.state.army.units) this.state.army.units = {};
-                        Object.keys(GAME_DATA.ARMY_CLASSES).forEach(id => { if (typeof this.state.army.units[id] !== 'number') this.state.army.units[id] = 0; });
+                        (GAME_DATA.ACTIONS.fishing || []).forEach(a => {
+                            if (typeof this.state.workers.fishing.assigned[a.id] !== 'number') this.state.workers.fishing.assigned[a.id] = 0;
+                            if (typeof this.state.workers.fishing.progress[a.id] !== 'number') this.state.workers.fishing.progress[a.id] = 0;
+                        });
+                        Object.keys(GAME_DATA.RECIPES || {}).forEach(skillId => {
+                            (GAME_DATA.RECIPES[skillId] || []).forEach(r => {
+                                if (!this.state.workers[skillId]) return;
+                                if (typeof this.state.workers[skillId].assigned[r.id] !== 'number') this.state.workers[skillId].assigned[r.id] = 0;
+                                if (typeof this.state.workers[skillId].progress[r.id] !== 'number') this.state.workers[skillId].progress[r.id] = 0;
+                            });
+                        });
+                        // Backfill empire skills
+                        if (!this.state.empire_skills) {
+                            this.state.empire_skills = {
+                                woodcutting: { level: 1, currentXP: 0, xpToNextLevel: 100 },
+                                mining: { level: 1, currentXP: 0, xpToNextLevel: 100 },
+                                fishing: { level: 1, currentXP: 0, xpToNextLevel: 100 },
+                                foraging: { level: 1, currentXP: 0, xpToNextLevel: 100 },
+                                hunting: { level: 1, currentXP: 0, xpToNextLevel: 100 }
+                            };
+                        } else {
+                            ['woodcutting','mining','fishing','foraging','hunting'].forEach(k => {
+                                if (!this.state.empire_skills[k]) this.state.empire_skills[k] = { level: 1, currentXP: 0, xpToNextLevel: 100 };
+                            });
+                        }
                      } catch (e) { console.error('Failed to load game, starting new.', e); this.state = new GameState(); }
                  }
              }
@@ -1204,7 +1351,7 @@
                 const gr = document.getElementById('goto-runecrafting'); if (gr) gr.addEventListener('click', () => { this.currentView = 'runecrafting'; this.render(); });
                 const gc = document.getElementById('goto-combat'); if (gc) gc.addEventListener('click', () => { this.currentView = 'combat'; this.render(); });
                 const gs = document.getElementById('goto-shop'); if (gs) gs.addEventListener('click', () => { this.currentView = 'shop'; this.render(); });
-                document.querySelectorAll('.start-action-btn').forEach(btn => { btn.addEventListener('click', () => { const duration = parseInt(prompt('Enter duration in minutes:', '15'), 10); if (isNaN(duration) || duration <= 0) return; this.game.startAction(btn.dataset.skillId, btn.dataset.actionId, duration); }); });
+                document.querySelectorAll('.start-action-btn').forEach(btn => { btn.addEventListener('click', () => { this.game.startAction(btn.dataset.skillId, btn.dataset.actionId); }); });
                 document.querySelectorAll('.craft-action-btn, .light-action-btn').forEach(btn => { btn.addEventListener('click', () => {
                     const s = btn.dataset.skillId; const a = btn.dataset.actionId;
                     if (s === 'runecrafting') {
@@ -1323,6 +1470,7 @@
                 const theme = GAME_DATA.SKILLS[skillId]?.theme || 'woodcutting';
                 const place = (skillId === 'woodcutting') ? 'Timber Lodge' : (skillId === 'mining') ? 'Mining Camp' : (skillId === 'foraging') ? 'Grove Pavilion' : (skillId === 'hunting') ? "Trapper's Lodge" : 'Workshop';
                 const workerName = (skillId === 'woodcutting') ? 'Timberhand' : (skillId === 'mining') ? 'Miner' : (skillId === 'foraging') ? 'Forager' : (skillId === 'hunting') ? 'Trapper' : 'Worker';
+                const empire = this.game.state.empire_skills[skillId];
                 return `
                     <div class="block p-4 mb-4 border border-${theme}">
                         <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
@@ -1330,6 +1478,7 @@
                                 <h2 class="text-lg font-bold">${place}</h2>
                                 <p class="text-secondary text-sm">${workerName}s work in the background. Assign them to specific tasks.</p>
                                 <p class="text-white text-sm mt-1">Workers: <span class="font-bold">${ws.total}</span></p>
+                                ${empire ? `<p class="text-xs text-green-300 mt-0.5">Guild Rank: <span class="font-mono">${empire.level}</span> • ${Math.floor(empire.currentXP)}/${empire.xpToNextLevel} XP</p>` : ''}
                             </div>
                             <div class="flex flex-col sm:flex-row gap-2">
                                 <button class="hire-worker-btn chimera-button px-3 py-2 rounded-md" data-skill-id="${skillId}">Hire ${workerName} — Cost: ${hireCost} gold</button>
@@ -1347,7 +1496,7 @@
                 const free = Math.max(0, total - sumAssigned);
                 const speedMult = this.game.getWorkerSpeedMultiplier(skillId, action);
                 const yieldMult = this.game.getWorkerYieldMultiplier(skillId, action);
-                const workerName = (skillId === 'woodcutting') ? 'Timberhands' : (skillId === 'mining') ? 'Miners' : (skillId === 'foraging') ? 'Foragers' : (skillId === 'hunting') ? 'Trappers' : 'Workers';
+                const workerName = (skillId === 'woodcutting') ? 'Timberhands' : (skillId === 'mining') ? 'Miners' : (skillId === 'fishing') ? 'Fishers' : (skillId === 'foraging') ? 'Foragers' : (skillId === 'hunting') ? 'Trappers' : (skillId === 'firemaking') ? 'Firekeepers' : (skillId === 'smithing') ? 'Smiths' : (skillId === 'cooking') ? 'Chefs' : (skillId === 'runecrafting') ? 'Scribes' : (skillId === 'alchemy') ? 'Alchemists' : (skillId === 'fletching') ? 'Fletchers' : (skillId === 'herblore') ? 'Herbalists' : (skillId === 'crafting') ? 'Crafters' : 'Workers';
                 return `
                     <div class="mt-3 p-2 rounded-md bg-black/30 border border-border-color">
                         <div class="flex items-center justify-between">
